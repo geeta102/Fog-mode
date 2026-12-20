@@ -53,12 +53,13 @@ def lambda_handler(event, context):
         return respond(200, items)
 
     if method == "POST" and path == "/trips":
-        required = ["t1_train", "t2_train", "change_station", "destination", "t1_arrival", "t2_departure"]
+        required = ["t1_train", "t2_train", "change_station", "destination",
+                    "t1_arrival", "t2_departure"]
         if any(not str(body.get(k, "")).strip() for k in required):
             return respond(400, {"error": "Please fill in all required fields"})
         item = {k: str(body[k]).strip() for k in required}
         item["change_station"] = item["change_station"].upper()
-         item["destination"] = item["destination"].upper()
+        item["destination"] = item["destination"].upper()
         try:
             datetime.fromisoformat(item["t1_arrival"])
             datetime.fromisoformat(item["t2_departure"])
@@ -67,8 +68,12 @@ def lambda_handler(event, context):
         for k in ["t1_platform", "t2_platform"]:
             if str(body.get(k, "")).strip():
                 item[k] = str(body[k]).strip()
-        item.update({"trip_id": uuid.uuid4().hex[:8], "sim_delay_min": 0, "status": "active",
-            "mode": "sim" if body.get("mode") == "sim" else "live"})
+        item.update({
+            "trip_id": uuid.uuid4().hex[:8],
+            "sim_delay_min": 0,
+            "status": "active",
+            "mode": "sim" if body.get("mode") == "sim" else "live",
+        })
         TRIPS.put_item(Item=item)
         return respond(200, {"trip_id": item["trip_id"]})
 
@@ -84,7 +89,7 @@ def lambda_handler(event, context):
         )
         run_checker()
         return respond(200, {"ok": True})
-    
+
     if method == "POST" and path == "/delete":
         TRIPS.delete_item(Key={"trip_id": str(body.get("trip_id", ""))})
         return respond(200, {"ok": True})
@@ -139,7 +144,7 @@ button{padding:9px 14px;border:0;border-radius:6px;background:#1a56db;color:#fff
 </form>
 <h2>Your trips</h2>
 <div id="list"></div>
-<p class="small">Demo mode: train delay is simulated. Set it below to see how alerts react.</p>
+<p class="small">Live trips track the train automatically. Simulated trips let you set the delay yourself to try out alerts.</p>
 <script>
 const LABEL={safe:"Safe",at_risk:"Connection at risk",will_miss:"Likely to miss",waiting:"Waiting for journey"};
 async function api(path,method,data){
@@ -186,6 +191,8 @@ document.getElementById("f").onsubmit=async e=>{
   if(res.error){alert(res.error);return;}
   e.target.reset();
   alert("Trip saved. It's now being watched and appears under Your trips.");
+  await api("/check","POST");
+  load();
 };
 load();
 setInterval(load,30000);
