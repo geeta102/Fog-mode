@@ -235,8 +235,7 @@ def check_all_trips():
         alerted = False
         if (result and level != "safe" and level != trip.get("last_level")
                 and TOPIC_ARN):
-            sns.publish(
-                next_lines = next_train_lines(trip, result, delay)
+            next_lines = next_train_lines(trip, result, delay)
             sns.publish(
                 TopicArn=TOPIC_ARN,
                 Subject=f"Fog Mode: connection {level.replace('_', ' ')}",
