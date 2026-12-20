@@ -53,17 +53,18 @@ def lambda_handler(event, context):
         return respond(200, items)
 
     if method == "POST" and path == "/trips":
-        required = ["t1_train", "t2_train", "change_station", "t1_arrival", "t2_departure"]
+        required = ["t1_train", "t2_train", "change_station", "destination", "t1_arrival", "t2_departure"]
         if any(not str(body.get(k, "")).strip() for k in required):
             return respond(400, {"error": "Please fill in all required fields"})
         item = {k: str(body[k]).strip() for k in required}
         item["change_station"] = item["change_station"].upper()
+         item["destination"] = item["destination"].upper()
         try:
             datetime.fromisoformat(item["t1_arrival"])
             datetime.fromisoformat(item["t2_departure"])
         except ValueError:
             return respond(400, {"error": "Invalid date or time"})
-        for k in ["t1_platform", "t2_platform", "next_train"]:
+        for k in ["t1_platform", "t2_platform"]:
             if str(body.get(k, "")).strip():
                 item[k] = str(body[k]).strip()
         item.update({"trip_id": uuid.uuid4().hex[:8], "sim_delay_min": 0, "status": "active",
@@ -127,8 +128,8 @@ button{padding:9px 14px;border:0;border-radius:6px;background:#1a56db;color:#fff
 <div><label>Train 1 arrival platform (optional)</label><input type="number" name="t1_platform"></div>
 <div><label>Train 2 departure platform (optional)</label><input type="number" name="t2_platform"></div>
 </div>
-<label>Next service you could take (optional)</label>
-<input name="next_train" placeholder="Train 12952 departing 19:10">
+<label>Your final destination station code</label>
+<input name="destination" placeholder="MMCT" required>
 <label>Delay data</label>
 <select name="mode" style="width:100%;padding:8px;border-radius:6px">
 <option value="live">Live tracking (automatic)</option>
