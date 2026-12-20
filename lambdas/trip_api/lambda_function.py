@@ -66,7 +66,8 @@ def lambda_handler(event, context):
         for k in ["t1_platform", "t2_platform", "next_train"]:
             if str(body.get(k, "")).strip():
                 item[k] = str(body[k]).strip()
-        item.update({"trip_id": uuid.uuid4().hex[:8], "sim_delay_min": 0, "status": "active"})
+        item.update({"trip_id": uuid.uuid4().hex[:8], "sim_delay_min": 0, "status": "active",
+            "mode": "sim" if body.get("mode") == "sim" else "live"})
         TRIPS.put_item(Item=item)
         return respond(200, {"trip_id": item["trip_id"]})
 
@@ -107,7 +108,7 @@ input{width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;box-sizing:
 .row{display:flex;gap:10px}.row>div{flex:1}
 button{padding:9px 14px;border:0;border-radius:6px;background:#1a56db;color:#fff;cursor:pointer;margin-top:12px}
 .badge{display:inline-block;padding:3px 10px;border-radius:12px;font-size:13px;color:#fff;margin-left:8px}
-.safe{background:#15803d}.at_risk{background:#d97706}.will_miss{background:#b91c1c}.none{background:#888}
+.safe{background:#15803d}.at_risk{background:#d97706}.will_miss{background:#b91c1c}.none{background:#888}.waiting{background:#888}
 .small{font-size:13px;color:#555;margin-top:6px}
 </style></head><body>
 <h1>Fog Mode</h1>
@@ -128,13 +129,18 @@ button{padding:9px 14px;border:0;border-radius:6px;background:#1a56db;color:#fff
 </div>
 <label>Next service you could take (optional)</label>
 <input name="next_train" placeholder="Train 12952 departing 19:10">
+<label>Delay data</label>
+<select name="mode" style="width:100%;padding:8px;border-radius:6px">
+<option value="live">Live tracking (automatic)</option>
+<option value="sim">Simulated (for demos)</option>
+</select>
 <button type="submit">Start watching this trip</button>
 </form>
 <h2>Your trips</h2>
 <div id="list"></div>
 <p class="small">Demo mode: train delay is simulated. Set it below to see how alerts react.</p>
 <script>
-const LABEL={safe:"Safe",at_risk:"Connection at risk",will_miss:"Likely to miss"};
+const LABEL={safe:"Safe",at_risk:"Connection at risk",will_miss:"Likely to miss",waiting:"Waiting for journey"};
 async function api(path,method,data){
   const r=await fetch(path,{method:method,headers:{"Content-Type":"application/json"},body:data?JSON.stringify(data):undefined});
   return r.json();
@@ -147,14 +153,18 @@ async function load(){
     const lv=t.last_level||"none";
     const left=t.last_time_left!==undefined?Math.round(t.last_time_left)+" min":"-";
     const checked=t.last_checked?new Date(t.last_checked).toLocaleTimeString():"-";
+    const live=t.mode==="live";
+    const removeBtn=`<button style="background:#777" onclick="removeTrip('${t.trip_id}')">Remove</button>`;
+    const controls=live
+      ? `<div class="row">${removeBtn}</div>`
+      : `<label>Simulated delay of train ${t.t1_train} (minutes)</label>
+         <div class="row"><input type="number" id="d-${t.trip_id}" value="${t.sim_delay_min}">
+         <button onclick="setDelay('${t.trip_id}')">Apply and check now</button>${removeBtn}</div>`;
     return `<div class="card"><b>Train ${t.t1_train} to ${t.t2_train}</b> at ${t.change_station}
     <span class="badge ${lv}">${LABEL[lv]||"Not checked yet"}</span>
     <div class="small">Arrives ${t.t1_arrival.replace("T"," ")}, next train departs ${t.t2_departure.replace("T"," ")}</div>
-    <div class="small">Time left after delay: ${left} | Last checked: ${checked}</div>
-    <label>Simulated delay of train ${t.t1_train} (minutes)</label>
-    <div class="row"><input type="number" id="d-${t.trip_id}" value="${t.sim_delay_min}">
-    <button onclick="setDelay('${t.trip_id}')">Apply and check now</button>
-    <button style="background:#777" onclick="removeTrip('${t.trip_id}')">Remove</button></div></div>`;
+    <div class="small">Time left after delay: ${left} | Data: ${t.last_source||"-"} | Last checked: ${checked}</div>
+    ${controls}</div>`;
   }).join("")||"<p>No trips yet.</p>";
   Object.keys(keep).forEach(id=>{const el=document.getElementById(id);if(el)el.value=keep[id];});
 }
