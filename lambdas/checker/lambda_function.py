@@ -69,9 +69,9 @@ def evaluate(trip, delay_min, data_age_min, station):
     }
 
 
-def fetch_live(train_no):
+def http_get(url):
     req = urllib.request.Request(
-        f"https://api.railradar.in/v1/trains/{train_no}/live",
+        url,
         headers={
             "Authorization": f"Bearer {API_KEY}",
             "Accept": "application/json",
@@ -83,6 +83,57 @@ def fetch_live(train_no):
     if not payload.get("success"):
         raise RuntimeError("API returned an error")
     return payload["data"]
+
+
+def fetch_live(train_no):
+    return http_get(f"https://api.railradar.in/v1/trains/{train_no}/live")
+
+
+def find_next_trains(trip, earliest, count=2):
+    """Trains from the change station to the destination leaving after `earliest`."""
+    if not API_KEY or not trip.get("destination"):
+        return []
+    found = []
+    for offset in (0, 1):                      # today, then tomorrow
+        day = (earliest + timedelta(days=offset)).date()
+        url = (f"https://api.railradar.in/v1/trains/between/"
+               f"{trip['change_station']}/{trip['destination']}?date={day.isoformat()}")
+        try:
+            data = http_get(url)
+        except Exception as e:
+            print("next train lookup failed:", e)
+            break
+        for item in data.get("trains", []):
+            if item["train"]["number"] == str(trip["t2_train"]):
+                continue                        # the train you are about to miss
+            dep = item["from"].get("departure")
+            if not dep:
+                continue
+            dep_dt = datetime.combine(day, datetime.strptime(dep, "%H:%M").time())
+            if dep_dt >= earliest:
+                found.append((dep_dt, item))
+        if found:
+            break
+    found.sort(key=lambda x: x[0])
+    return found[:count]
+
+
+def next_train_lines(trip, result, delay):
+    new_arrival = parse(trip["t1_arrival"]) + timedelta(minutes=delay)
+    earliest = new_arrival + timedelta(minutes=result["walk_worst_min"])
+    options = find_next_trains(trip, earliest)
+    if not options:
+        return ["Next trains: we could not find one automatically. "
+                "Please check the railway app for the next service."]
+    lines = [f"Next trains you could take from {trip['change_station']} "
+             f"to {trip['destination']}:"]
+    for dep_dt, item in options:
+        when = "tomorrow " if dep_dt.date() > earliest.date() else ""
+        arr = item["to"].get("arrival")
+        extra = f", reaches {trip['destination']} at {arr}" if arr else ""
+        lines.append(f"- {item['train']['number']} {item['train']['name']}, "
+                     f"departs {when}{dep_dt:%H:%M}{extra}")
+    return lines
 
 
 def get_delay(trip, now):
@@ -121,7 +172,7 @@ def get_delay(trip, now):
         return 0.0, 999.0, "no data", {}
 
 
-def build_message(trip, result, delay, source, data_age):
+def build_message(trip, result, delay, source, data_age, next_lines):
     headline = ("You will likely MISS your connection"
                 if result["level"] == "will_miss" else "Your connection is AT RISK")
     lines = [
@@ -136,9 +187,10 @@ def build_message(trip, result, delay, source, data_age):
             f"Platforms not set, so platform change could take "
             f"{int(result['walk_best_min'])} to {int(result['walk_worst_min'])} min."
         )
-    if trip.get("next_train"):
-        lines.append(f"Next service you could take: {trip['next_train']}")
+    lines.append("")
+    lines.extend(next_lines)
     if source != "simulated":
+        lines.append("")
         lines.append(f"Data: {source}, last updated {int(data_age)} min ago.")
     return "\n".join(lines)
 
@@ -184,9 +236,11 @@ def check_all_trips():
         if (result and level != "safe" and level != trip.get("last_level")
                 and TOPIC_ARN):
             sns.publish(
+                next_lines = next_train_lines(trip, result, delay)
+            sns.publish(
                 TopicArn=TOPIC_ARN,
                 Subject=f"Fog Mode: connection {level.replace('_', ' ')}",
-                Message=build_message(trip, result, delay, source, data_age),
+                Message=build_message(trip, result, delay, source, data_age, next_lines),
             )
             alerted = True
 
