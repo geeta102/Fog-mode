@@ -110,12 +110,12 @@ Never commit your API key. It lives in the Lambda environment variables only.
 - Platform change times are estimates.
 - "Next trains" come from the timetable. They do not account for cancellations or seat availability.
 - Live data is crowdsourced and can be patchy or stale.
-- The page has no login. Anyone with the link can add or remove trips, and alerts go to the single email subscribed to the SNS topic. A real version would need user accounts, for example with Cognito.
+- - There are no user accounts yet. The page has no login, so anyone with the link can add or remove trips, and every alert goes to the one email address I subscribed to the SNS topic (my own).
 - The IAM permissions are broader than they should be. That was fine for a hackathon, not for production.
 
 ## What I would do next
 
 - Fill in scheduled times automatically from the train number
 - Take platform numbers from live station boards where available
-- Add accounts, so each person gets alerts at their own email or phone
+- - Add a login page (Amazon Cognito). Whichever email you sign in with becomes the address your alerts are sent to, and each person only sees their own trips
 - Learn typical delay growth for fog-affected routes instead of assuming the current delay stays flat
