@@ -1,5 +1,6 @@
 import json
 import os
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -8,6 +9,9 @@ import boto3
 BASE_BUFFER = 5
 STALE_EXTRA_BUFFER = 5
 STALE_AFTER = 15
+IST = timezone(timedelta(hours=5, minutes=30))
+LIVE_WINDOW_BEFORE_H = 3     # start tracking this many hours before arrival
+LIVE_MIN_INTERVAL = 10       # minutes between API calls per trip
 
 dynamodb = boto3.resource("dynamodb")
 sns = boto3.client("sns")
@@ -15,6 +19,7 @@ sns = boto3.client("sns")
 TRIPS_TABLE = os.environ.get("TRIPS_TABLE", "FogTrips")
 STATIONS_TABLE = os.environ.get("STATIONS_TABLE", "FogStations")
 TOPIC_ARN = os.environ.get("SNS_TOPIC_ARN", "")
+API_KEY = os.environ.get("RAILRADAR_API_KEY", "")
 DEFAULT_STATION = {"best": 3, "worst": 15}
 
 
@@ -23,7 +28,6 @@ def parse(t):
 
 
 def clean(value):
-    """DynamoDB returns numbers as Decimal; convert to normal floats."""
     if isinstance(value, Decimal):
         return float(value)
     if isinstance(value, dict):
@@ -65,17 +69,61 @@ def evaluate(trip, delay_min, data_age_min, station):
     }
 
 
-def get_delay(trip):
-    """Returns (delay_minutes, data_age_minutes).
-    Simulated: reads sim_delay_min from the trip. Swap in RailRadar here later."""
-    return float(trip.get("sim_delay_min", 0)), 0.0
+def fetch_live(train_no):
+    req = urllib.request.Request(
+        f"https://api.railradar.in/v1/trains/{train_no}/live",
+        headers={
+            "Authorization": f"Bearer {API_KEY}",
+            "Accept": "application/json",
+            "User-Agent": "fog-mode/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        payload = json.loads(resp.read().decode())
+    if not payload.get("success"):
+        raise RuntimeError("API returned an error")
+    return payload["data"]
 
 
-def build_message(trip, result, delay):
-    if result["level"] == "will_miss":
-        headline = "You will likely MISS your connection"
-    else:
-        headline = "Your connection is AT RISK"
+def get_delay(trip, now):
+    """Returns (delay_min or None, data_age_min, source, fields_to_save)."""
+    if trip.get("mode", "sim") != "live" or not API_KEY:
+        return float(trip.get("sim_delay_min", 0)), 0.0, "simulated", {}
+
+    def age_of(ts):
+        return max(0.0, (now - datetime.fromisoformat(ts)).total_seconds() / 60)
+
+    arrival = parse(trip["t1_arrival"]).replace(tzinfo=IST)
+    if now < arrival - timedelta(hours=LIVE_WINDOW_BEFORE_H):
+        return None, 0.0, "waiting", {}          # too early to track
+
+    last_fetch = trip.get("last_live_fetch")
+    if last_fetch and trip.get("live_delay") is not None:
+        if age_of(last_fetch) < LIVE_MIN_INTERVAL:   # reuse, save API quota
+            return (float(trip["live_delay"]),
+                    age_of(trip["live_updated_at"]), "live", {})
+    try:
+        data = fetch_live(trip["t1_train"])
+        delay, updated = data.get("delayMinutes"), data.get("lastUpdatedAt")
+        if delay is None or not updated:
+            raise ValueError("no live data yet")
+        fields = {
+            "last_live_fetch": now.isoformat(),
+            "live_delay": Decimal(str(delay)),
+            "live_updated_at": updated,
+        }
+        return float(delay), age_of(updated), "live", fields
+    except Exception as e:
+        print("live fetch failed:", e)
+        if trip.get("live_delay") is not None:
+            return (float(trip["live_delay"]),
+                    age_of(trip["live_updated_at"]), "last known", {})
+        return 0.0, 999.0, "no data", {}
+
+
+def build_message(trip, result, delay, source, data_age):
+    headline = ("You will likely MISS your connection"
+                if result["level"] == "will_miss" else "Your connection is AT RISK")
     lines = [
         f"{headline} at {trip['change_station']}.",
         f"Train {trip['t1_train']} is running about {int(delay)} min late.",
@@ -90,17 +138,31 @@ def build_message(trip, result, delay):
         )
     if trip.get("next_train"):
         lines.append(f"Next service you could take: {trip['next_train']}")
+    if source != "simulated":
+        lines.append(f"Data: {source}, last updated {int(data_age)} min ago.")
     return "\n".join(lines)
 
 
 def check_all_trips():
     trips_table = dynamodb.Table(TRIPS_TABLE)
     stations_table = dynamodb.Table(STATIONS_TABLE)
+    now = datetime.now(IST)
     summary = []
 
     for raw in trips_table.scan().get("Items", []):
         trip = clean(raw)
+        key = {"trip_id": raw["trip_id"]}
         if trip.get("status") != "active":
+            continue
+
+        departure = parse(trip["t2_departure"]).replace(tzinfo=IST)
+        if trip.get("mode") == "live" and now > departure + timedelta(minutes=15):
+            trips_table.update_item(
+                Key=key,
+                UpdateExpression="SET #s = :d",
+                ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={":d": "done"},
+            )
             continue
 
         station = DEFAULT_STATION
@@ -110,41 +172,50 @@ def check_all_trips():
         if found:
             station = clean(found)
 
-        delay, data_age = get_delay(trip)
-        result = evaluate(trip, delay, data_age, station)
-        level = result["level"]
+        delay, data_age, source, fields = get_delay(trip, now)
+        result = None
+        if delay is None:
+            level = "waiting"
+        else:
+            result = evaluate(trip, delay, data_age, station)
+            level = result["level"]
 
-        # alert only when the situation changes, so no spam every check
         alerted = False
-        if level != "safe" and level != trip.get("last_level") and TOPIC_ARN:
+        if (result and level != "safe" and level != trip.get("last_level")
+                and TOPIC_ARN):
             sns.publish(
                 TopicArn=TOPIC_ARN,
                 Subject=f"Fog Mode: connection {level.replace('_', ' ')}",
-                Message=build_message(trip, result, delay),
+                Message=build_message(trip, result, delay, source, data_age),
             )
             alerted = True
 
+        values = {
+            ":l": level,
+            ":t": datetime.now(timezone.utc).isoformat(),
+            ":src": source,
+        }
+        expr = "SET last_level = :l, last_checked = :t, last_source = :src"
+        if result:
+            expr += ", last_time_left = :tl"
+            values[":tl"] = Decimal(str(result["time_left_min"]))
+        for i, (k, v) in enumerate(fields.items()):
+            expr += f", {k} = :u{i}"
+            values[f":u{i}"] = v
+
         trips_table.update_item(
-            Key={"trip_id": raw["trip_id"]},
-            UpdateExpression="SET last_level = :l, last_checked = :t",
-            ExpressionAttributeValues={
-                ":l": level,
-                ":t": datetime.now(timezone.utc).isoformat(),
-            },
+            Key=key, UpdateExpression=expr, ExpressionAttributeValues=values
         )
-        summary.append(
-            {"trip_id": raw["trip_id"], "level": level, "alerted": alerted}
-        )
+        summary.append({"trip_id": raw["trip_id"], "level": level,
+                        "source": source, "alerted": alerted})
 
     return {"statusCode": 200, "body": json.dumps(summary)}
 
 
 def lambda_handler(event, context):
-    # manual test mode from step 1
-    if "trip" in event:
+    if "trip" in event:                      # manual test mode from step 1
         result = evaluate(
             event["trip"], event["delay_min"], event["data_age_min"], event["station"]
         )
         return {"statusCode": 200, "body": json.dumps(result)}
-    # normal mode: check every active trip in the database
     return check_all_trips()
